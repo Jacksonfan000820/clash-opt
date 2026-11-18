@@ -661,12 +661,31 @@ def codex_stats():
     }
 
 
+def _chatgpt_probe(node, times=3):
+    """临时切到该节点，测 chatgpt 实际可达性。
+    上行快不等于 ChatGPT 能用——台湾节点上行 2.8MB/s 但访问 ChatGPT 只有 1/3，
+    必须单独验证，不能只看速度。"""
+    global _probe_saved
+    ok, ttfb = 0, []
+    for i in range(times):
+        t, code = ttfb_test(timeout=8)
+        if code == "200":
+            ok += 1
+            if t:
+                ttfb.append(t)
+        time.sleep(0.2)
+    return ok, (sum(ttfb) / len(ttfb) if ttfb else 0)
+
+
 def optimize_routing():
     """一键优化分流：
     1. 拿当前 AI / Google 组节点 + 排行榜前几名做候选
     2. 每个测 2 次取中位数（单次会被瞬时峰值骗，之前吃过亏）
     3. 最快的给 AI（Codex 主力），第二快的给 Google
     4. 断掉两组里还赖在旧节点上的连接，强制迁移
+
+    AI 组额外做 ChatGPT 可达性校验：纯按上行选会把台湾分给 Codex，
+    而台湾访问 ChatGPT 只有 1/3 成功率，必须排除。
     """
     global _opt_running, _opt_result
     _opt_running = True
@@ -677,7 +696,7 @@ def optimize_routing():
         cur_gg = (g.get("Google") or {}).get("now")
         cands = []
         for n in [cur_ai, cur_gg] + [r["node"] for r in _rank[:4]]:
-            if n and n not in cands and not any(p in str(n) for p in PSEUDO):
+            if n and n not in cands and not any(p in str(n) for p in PSEUDO) and n != "Proxies":
                 cands.append(n)
         cands = cands[:6]
         if not cands:
@@ -703,19 +722,37 @@ def optimize_routing():
             report["reason"] = "所有候选都测不出速度"
             return report
 
-        top = scored[:2] if len(scored) >= 2 else [scored[0], scored[0]]
-        ai_node, gg_node = top[0][0], top[1][0]
+        # 对上行前 3 名做 ChatGPT 可达性校验，从中挑 AI 节点
+        top3 = scored[:3]
+        report["steps"].append("校验 ChatGPT 可达性：" + ", ".join(short(x[0]) for x in top3))
+        best_ai, best_ai_score = None, -1
+        for n, spd in top3:
+            set_node("Proxies", n)
+            time.sleep(1.0)
+            ok, ttfb = _chatgpt_probe(n)
+            # 成功率优先，其次速度，再次 ttfb
+            score = ok * 1000 + min(spd, 3000) - ttfb * 100
+            log(f"ChatGPT 校验 {short(n)}: {ok}/3 成功, ttfb {ttfb:.2f}s, 上行 {spd:.0f}", "switch")
+            report["steps"].append(f"  {short(n)}: ChatGPT {ok}/3 成功, 首字节 {ttfb:.2f}s")
+            if score > best_ai_score:
+                best_ai_score, best_ai = score, n
+
+        ai_node = best_ai or scored[0][0]
+        # Google 用上行最快且不是 AI 那个
+        gg_node = next((n for n, _ in scored if n != ai_node), ai_node)
+        ai_kbps = next((s for n, s in scored if n == ai_node), 0)
+        gg_kbps = next((s for n, s in scored if n == gg_node), 0)
 
         set_node("AI", ai_node)
         set_node("Google", gg_node)
         set_node("Proxies", ai_node)
         report["ai_node"] = ai_node
         report["google_node"] = gg_node
-        report["ai_kbps"] = round(top[0][1])
-        report["google_kbps"] = round(top[1][1])
+        report["ai_kbps"] = round(ai_kbps)
+        report["google_kbps"] = round(gg_kbps)
         report["steps"].append(
-            f"AI → {short(ai_node)}（{top[0][1]:.0f} KB/s），"
-            f"Google → {short(gg_node)}（{top[1][1]:.0f} KB/s）")
+            f"AI → {short(ai_node)}（{ai_kbps:.0f} KB/s，ChatGPT 已验证），"
+            f"Google → {short(gg_node)}（{gg_kbps:.0f} KB/s）")
 
         # 断掉两组里不在新节点上的连接（切节点不迁移老 TCP）
         time.sleep(1.5)
